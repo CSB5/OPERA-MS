@@ -6,7 +6,8 @@
 //!    read sequence of each gap (`pre_consensus.fa`, all scaffolds;
 //!    `extract_read_sequence`).
 //! 2. minimap2 + racon polish each pre-consensus (`scaffold_racon`), in a
-//!    directory per scaffold that only exists while its job runs.
+//!    directory per scaffold that only exists while its job runs; a
+//!    scaffold without usable read overlaps keeps its pre-consensus.
 //! 3. Two tilings: the contigs are mapped on the consensus with minimap2 and
 //!    the contig sequences put back in place of the consensus (`remap`).
 //! 4. `scaffoldSeq.fasta.filled`: filled scaffolds, the others unchanged.
@@ -1433,7 +1434,14 @@ fn racon_job(
     Ok((scaff.to_string(), racon))
 }
 
-/// `racon.fa` of a scaffold.
+/// racon 1.x's error (exit code 1) when no overlap is left once it has
+/// dropped the invalid ones, including with `-u`: an empty PAF, or
+/// alignments whose query and target spans differ too much.
+const RACON_NO_OVERLAP: &str = "empty overlap set!";
+
+/// `racon.fa` of a scaffold: the pre-consensus as is without a read pool
+/// or a read overlap racon can use (what `-u` gives for a target without
+/// coverage, and what racon 0.x of OPERA-MS 0.9 output).
 fn scaffold_racon(
     rec: &StepRecorder<'_>,
     dir: &str,
@@ -1445,9 +1453,12 @@ fn scaffold_racon(
     let pre = format!("{dir}/pre_consensus.fa");
     let pool = format!("{dir}/{POOL}");
     let racon_fa = format!("{dir}/racon.fa");
-    if !Path::new(&pool).exists() {
+    let unpolished = || -> Result<()> {
         fs::copy(&pre, &racon_fa).with_context(|| format!("cannot copy {pre}"))?;
-        return Ok(());
+        Ok(())
+    };
+    if !Path::new(&pool).exists() {
+        return unpolished();
     }
     let paf = format!("{pre}.filtered.paf");
     let report = Pipeline::new(
@@ -1460,6 +1471,9 @@ fn scaffold_racon(
     .run()
     .with_context(|| format!("Error during minimap2. Please see {paf}.err for details"))?;
     rec.record(&report);
+    if fs::metadata(&paf).is_ok_and(|m| m.len() == 0) {
+        return unpolished();
+    }
     // racon 1.x with the parameters of the racon 0.x OPERA-MS 0.9 used
     // (window 500, match 5, mismatch -4) and a single linear gap penalty
     // (-8, its gap opening); `-u` keeps the targets without coverage; the
@@ -1469,11 +1483,24 @@ fn scaffold_racon(
     let args = [
         "-u", "-t", &threads, "-w", "500", "-m", "5", "-x", "-4", "-g", "-8", &pool, &paf, &pre,
     ];
-    let report = Pipeline::new(Cmd::new(format!("{racon_dir}/racon")).args(args))
+    let err = format!("{racon_fa}.err");
+    let racon = Pipeline::new(Cmd::new(format!("{racon_dir}/racon")).args(args))
         .stdout(Output::File(raw.clone().into()))
-        .stderr(Output::File(format!("{racon_fa}.err").into()))
-        .run()
-        .with_context(|| format!("Error during racon. Please see {racon_fa}.err for details"))?;
+        .stderr(Output::File(err.clone().into()));
+    let report = match racon.run() {
+        Ok(report) => report,
+        Err(e) => {
+            if let Some(report) = e.report() {
+                rec.record(report);
+            }
+            if fs::read_to_string(&err).is_ok_and(|t| t.contains(RACON_NO_OVERLAP)) {
+                remove_if_exists(&raw)?;
+                return unpolished();
+            }
+            return Err(e)
+                .with_context(|| format!("Error during racon. Please see {err} for details"));
+        }
+    };
     rec.record(&report);
     let text = read(&raw)?;
     let mut out = String::with_capacity(text.len());
@@ -1491,7 +1518,7 @@ fn scaffold_racon(
     write(&racon_fa, &out)?;
     fs::remove_file(&raw).with_context(|| format!("cannot remove {raw}"))?;
     if fs::metadata(&racon_fa).is_ok_and(|m| m.len() == 0) {
-        fs::copy(&pre, &racon_fa).with_context(|| format!("cannot copy {pre}"))?;
+        return unpolished();
     }
     Ok(())
 }
@@ -1819,5 +1846,61 @@ mod tests {
         let paf = "c\t4\nc\t4\na\t6\n";
         let out = get_contig_in_gap(paf, fa.to_str().unwrap()).unwrap();
         assert_eq!(out, ">a\nACGTTT\n>c\nCCCA\n");
+    }
+
+    /// `minimap2` and `racon` stubs in `dir`: minimap2 writes `paf`, racon
+    /// prints `racon_err` and exits with 1.
+    fn stub_tools(dir: &Path, paf: &str, racon_err: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, body) in [
+            ("minimap2", format!("printf '{paf}'")),
+            ("racon", format!("echo '{racon_err}' >&2; exit 1")),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn racon_without_usable_overlap_keeps_the_pre_consensus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bench = opera_ms_core::bench::Benchmark::create(tmp.path().join("b.tsv")).unwrap();
+        let tools = tmp.path().join("bin");
+        let dir = tmp.path().join("job");
+        fs::create_dir_all(&tools).unwrap();
+        let (tools_s, dir_s) = (tools.to_str().unwrap(), dir.to_str().unwrap());
+        let pre = ">opera_scaffold_1\nACGT\n";
+        // (PAF, racon's error, kept unpolished)
+        let cases = [
+            ("", "", true),
+            (
+                "r\\t1\\n",
+                "[racon::Polisher::initialize] error: empty overlap set!",
+                true,
+            ),
+            (
+                "r\\t1\\n",
+                "[racon::Polisher::initialize] error: other",
+                false,
+            ),
+        ];
+        for (paf, racon_err, unpolished) in cases {
+            remove_if_exists(dir_s).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("pre_consensus.fa"), pre).unwrap();
+            fs::write(dir.join(POOL), "").unwrap();
+            stub_tools(&tools, paf, racon_err);
+            let result: Result<()> =
+                bench.step("gap", |rec| scaffold_racon(rec, dir_s, tools_s, tools_s, 1));
+            if unpolished {
+                result.unwrap();
+                assert_eq!(fs::read_to_string(dir.join("racon.fa")).unwrap(), pre);
+            } else {
+                let e = format!("{:#}", result.unwrap_err());
+                assert!(e.starts_with("Error during racon."), "{e}");
+                assert!(e.contains("error: other"), "{e}");
+            }
+        }
     }
 }

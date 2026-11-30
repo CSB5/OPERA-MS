@@ -60,6 +60,11 @@
   allocation per contig, and a set that was filled but never read is gone.
   Same outputs. A search that hits the time limit (`--opera-lg-timeout`)
   goes further before it.
+- **Fix:** the gap filling (step 8) no longer stops when racon finds no
+  usable read overlap for a scaffold (`racon.fa.err`: `empty overlap
+  set!`; racon 1.x exits with an error there, even with `-u`): the
+  scaffold keeps its pre-consensus, as a scaffold without reads already
+  did. Outputs are unchanged otherwise.
 
 ## 2.0.0
 
