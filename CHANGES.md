@@ -72,6 +72,14 @@
   unpolished). With `--keep-intermediate`, every command goes to
   `GAPFILLING/racon_jobs.log.gz`. A failed command is still reported in
   full in the error.
+- **Fix:** the peak memory of a command (`opera-ms.log`, and
+  `peak_rss_single_mb` in `benchmark.tsv`) is its own. It was never below
+  the peak of `opera-ms` itself so far (Linux passes a program's peak on
+  to the commands it starts): after a step where `opera-ms` used 231 GB,
+  every later command, racon jobs included, showed 231 GB. The peak is
+  now read from `/proc` while the command runs when needed; a command too
+  short for a reading shows `peak <= <MB of opera-ms>` (`NA` in
+  `benchmark.tsv`, as for a step without commands).
 
 ## 2.0.0
 

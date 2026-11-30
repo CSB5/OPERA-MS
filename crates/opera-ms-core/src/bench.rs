@@ -5,7 +5,9 @@
 //! - CPU time of external processes is exact: `wait4` usage of every
 //!   process the step ran (see [`crate::runner`]), plus the CPU time of
 //!   `opera-ms` itself during the step (`getrusage`);
-//! - `peak_rss_single_mb` is the largest single process (exact, `wait4`);
+//! - `peak_rss_single_mb` is the largest single process among those whose
+//!   peak is known (`wait4`, or read from `/proc` while it ran: see
+//!   [`crate::runner::ProcessReport::peak_kb`]), `NA` if none;
 //! - `peak_rss_total_mb` is the peak of the memory of `opera-ms` and all
 //!   its descendants together, sampled from `/proc` (every 0.5 s by
 //!   default, so a very short peak can be missed).
@@ -56,7 +58,7 @@ impl Status {
 struct Totals {
     user: Duration,
     system: Duration,
-    max_rss_kb: u64,
+    max_rss_kb: Option<u64>,
     processes: usize,
 }
 
@@ -64,7 +66,10 @@ impl Totals {
     fn add_usage(&mut self, usage: &Usage) {
         self.user += usage.user;
         self.system += usage.system;
-        self.max_rss_kb = self.max_rss_kb.max(usage.max_rss_kb);
+    }
+
+    fn add_peak(&mut self, peak_kb: Option<u64>) {
+        self.max_rss_kb = self.max_rss_kb.max(peak_kb);
     }
 }
 
@@ -89,6 +94,7 @@ impl<'a> StepRecorder<'a> {
         if let Ok(mut totals) = self.totals.lock() {
             for process in &report.processes {
                 totals.add_usage(&process.usage);
+                totals.add_peak(process.peak_kb);
                 totals.processes += 1;
             }
         }
@@ -327,7 +333,7 @@ impl Benchmark {
         if let Ok(mut run_totals) = self.run_totals.lock() {
             run_totals.user += totals.user;
             run_totals.system += totals.system;
-            run_totals.max_rss_kb = run_totals.max_rss_kb.max(totals.max_rss_kb);
+            run_totals.add_peak(totals.max_rss_kb);
             run_totals.processes += totals.processes;
         }
         result
@@ -372,7 +378,7 @@ impl Benchmark {
             totals.user.as_secs_f64(),
             totals.system.as_secs_f64(),
             cpu.as_secs_f64() / 3600.0,
-            mb(totals.max_rss_kb),
+            totals.max_rss_kb.map_or_else(|| "NA".to_string(), mb),
             totals.processes,
         ));
     }

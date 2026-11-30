@@ -11,6 +11,14 @@
 //! - Each run returns the exit status and resource usage (CPU time, peak
 //!   memory) of every process, for the per-step benchmark.
 //!
+//! Peak memory: a child's `wait4` peak is never below the peak of
+//! `opera-ms` itself when the child started (Linux carries the parent's
+//! high-water mark over `exec`), so a small command run after `opera-ms`
+//! grew reports `opera-ms`'s peak. The runner therefore also reads each
+//! process's own peak (`VmHWM`, with its descendants) from `/proc` while
+//! it runs, and keeps the `wait4` value only when it is above the peak of
+//! `opera-ms` (see [`ProcessReport::peak_kb`]).
+//!
 //! Children run in their own process group, so a Ctrl-C on the terminal
 //! doesn't reach them: the binary must call [`kill_all_running`] from its
 //! signal handler.
@@ -319,10 +327,10 @@ impl Pipeline {
         let result = run_pipeline(self);
         match &result {
             Ok(report) => log(&format!(
-                "  #{id} done: {:.1} s wall, {:.1} s CPU, {} MB peak",
+                "  #{id} done: {:.1} s wall, {:.1} s CPU, {}",
                 report.wall.as_secs_f64(),
                 report.cpu().as_secs_f64(),
-                report.max_rss_kb() / 1024
+                report.peak_text()
             )),
             Err(err) => log(&format!("  #{id} failed: {err}")),
         }
@@ -367,7 +375,17 @@ impl Pipeline {
 pub struct ProcessReport {
     pub program: String,
     pub exit: Exit,
+    /// `wait4` usage; its `max_rss_kb` may be the peak of `opera-ms`
+    /// itself (see the module documentation): use [`Self::peak_kb`].
     pub usage: Usage,
+    /// The peak memory of the process (and its descendants), in kilobytes:
+    /// its `wait4` peak if above the peak of `opera-ms` when it ended
+    /// (exact), otherwise the largest `VmHWM` read while it ran (exact up
+    /// to the last reading); `None` if it ended before the first reading.
+    pub peak_kb: Option<u64>,
+    /// The peak of `opera-ms` when the process ended: when `peak_kb` is
+    /// `None`, the process's peak was at most this.
+    pub peak_bound_kb: u64,
     /// Killed by the runner (timeout, or another process of the pipeline
     /// failed), as opposed to failing on its own.
     pub killed_by_runner: bool,
@@ -389,13 +407,21 @@ impl RunReport {
             .sum()
     }
 
-    /// Peak memory of the largest single process, in kilobytes.
-    pub fn max_rss_kb(&self) -> u64 {
-        self.processes
-            .iter()
-            .map(|p| p.usage.max_rss_kb)
-            .max()
-            .unwrap_or(0)
+    /// Peak memory of the largest single process whose peak is known, in
+    /// kilobytes (see [`ProcessReport::peak_kb`]).
+    pub fn peak_kb(&self) -> Option<u64> {
+        self.processes.iter().filter_map(|p| p.peak_kb).max()
+    }
+
+    /// "1234 MB peak", or the bound when no peak is known.
+    pub fn peak_text(&self) -> String {
+        match self.peak_kb() {
+            Some(kb) => format!("{} MB peak", kb / 1024),
+            None => {
+                let bound = self.processes.iter().map(|p| p.peak_bound_kb).max();
+                format!("peak <= {} MB", bound.unwrap_or(0) / 1024)
+            }
+        }
     }
 }
 
@@ -503,13 +529,16 @@ pub fn humanize(d: Duration) -> String {
     }
 }
 
-fn describe_failure(exit: Exit, usage: &Usage) -> String {
-    match exit {
+fn describe_failure(process: &ProcessReport) -> String {
+    match process.exit {
         Exit::Code(code) => format!("exited with code {code}"),
         Exit::Signal(signal::SIGKILL) => format!(
-            "was killed by SIGKILL, probably by the out-of-memory killer (its peak memory was \
-             {} MB; check `dmesg`, or lower --num-processors)",
-            usage.max_rss_kb / 1024
+            "was killed by SIGKILL, probably by the out-of-memory killer ({}check `dmesg`, or \
+             lower --num-processors)",
+            process
+                .peak_kb
+                .map(|kb| format!("its peak memory was {} MB; ", kb / 1024))
+                .unwrap_or_default()
         ),
         Exit::Signal(sig @ (signal::SIGSEGV | signal::SIGABRT)) => {
             format!("crashed ({})", signal::name(sig))
@@ -639,6 +668,77 @@ fn spawn_all(pipeline: &Pipeline, command_text: &str) -> Result<Started, RunErro
     Ok(started)
 }
 
+/// When to read the processes' peak memory: 10 ms after the start, then
+/// at doubling intervals up to every 0.5 s (a short process gets a few
+/// readings, a long one one every 0.5 s).
+struct PeakPoll {
+    next: Instant,
+    interval: Duration,
+}
+
+impl PeakPoll {
+    const FIRST: Duration = Duration::from_millis(10);
+    const MAX: Duration = Duration::from_millis(500);
+
+    fn new() -> Self {
+        Self {
+            next: Instant::now() + Self::FIRST,
+            interval: Self::FIRST,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.interval = (self.interval * 2).min(Self::MAX);
+        self.next = Instant::now() + self.interval;
+    }
+}
+
+/// A `kB` field of `/proc/<pid>/status` (none for a zombie: its memory is
+/// already gone).
+fn status_kb(pid: u32, field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(field))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+}
+
+/// The children of `pid` (best effort: `/proc/<pid>/task/*/children`).
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+        .flat_map(|text| {
+            text.split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect::<Vec<u32>>()
+        })
+        .collect()
+}
+
+/// The largest peak (`VmHWM`, its own since its `exec`) of `pid` and its
+/// descendants, like `wait4`'s largest single process.
+fn tree_hwm_kb(pid: u32) -> Option<u64> {
+    let mut peak = status_kb(pid, "VmHWM:");
+    let mut todo = children(pid);
+    let mut seen = 0;
+    while let Some(child) = todo.pop() {
+        seen += 1;
+        if seen > 10_000 {
+            break;
+        }
+        if let Some(kb) = status_kb(child, "VmHWM:") {
+            peak = Some(peak.map_or(kb, |p| p.max(kb)));
+        }
+        todo.extend(children(child));
+    }
+    peak
+}
+
 fn run_pipeline(pipeline: &Pipeline) -> Result<RunReport, RunError> {
     let command_text = pipeline.display();
     let start = Instant::now();
@@ -658,6 +758,8 @@ fn run_pipeline(pipeline: &Pipeline) -> Result<RunReport, RunError> {
     drop(sender);
 
     let deadline = pipeline.timeout.map(|t| start + t);
+    let mut peaks: Vec<Option<u64>> = vec![None; pids.len()];
+    let mut poll = PeakPoll::new();
     let mut exited = vec![false; pids.len()];
     let mut killed_by_runner = vec![false; pids.len()];
     let mut first_failure: Option<usize> = None;
@@ -675,22 +777,30 @@ fn run_pipeline(pipeline: &Pipeline) -> Result<RunReport, RunError> {
         }
     };
     while remaining > 0 {
-        let event = match deadline {
-            Some(deadline) if !timed_out => {
-                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(event) => event,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        timed_out = true;
-                        kill_rest(&exited, &mut killed_by_runner);
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let wake = match deadline {
+            Some(deadline) if !timed_out => poll.next.min(deadline),
+            _ => poll.next,
+        };
+        let event = match receiver.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|d| !timed_out && Instant::now() >= d) {
+                    timed_out = true;
+                    kill_rest(&exited, &mut killed_by_runner);
                 }
+                if Instant::now() >= poll.next {
+                    for (index, pid) in pids.iter().enumerate() {
+                        if !exited[index] {
+                            if let Some(kb) = tree_hwm_kb(*pid) {
+                                peaks[index] = Some(peaks[index].map_or(kb, |p| p.max(kb)));
+                            }
+                        }
+                    }
+                    poll.advance();
+                }
+                continue;
             }
-            _ => match receiver.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let (index, result) = event;
         exited[index] = true;
@@ -712,20 +822,33 @@ fn run_pipeline(pipeline: &Pipeline) -> Result<RunReport, RunError> {
         processes: Vec::new(),
         wall: Duration::ZERO,
     };
-    for (index, (pid, cmd)) in pids.iter().zip(&pipeline.cmds).enumerate() {
+    let mut reaped = Vec::with_capacity(pids.len());
+    for (index, pid) in pids.iter().enumerate() {
         match sys::reap(*pid) {
-            Ok((exit, usage)) => report.processes.push(ProcessReport {
-                program: cmd.program_name(),
-                exit,
-                usage,
-                // Only if it really died of our SIGKILL: a process can exit
-                // on its own just before the kill reaches the group.
-                killed_by_runner: killed_by_runner[index] && exit == Exit::Signal(signal::SIGKILL),
-            }),
+            Ok(ended) => reaped.push((index, ended)),
             Err(source) => {
                 wait_error.get_or_insert((index, source));
             }
         }
+    }
+    // read after the processes ended: at least what they inherited
+    let bound = sys::self_usage().map_or(u64::MAX, |u| u.max_rss_kb);
+    for (index, (exit, usage)) in reaped {
+        let cmd = &pipeline.cmds[index];
+        report.processes.push(ProcessReport {
+            program: cmd.program_name(),
+            exit,
+            usage,
+            peak_kb: if usage.max_rss_kb > bound {
+                Some(usage.max_rss_kb)
+            } else {
+                peaks[index]
+            },
+            peak_bound_kb: bound,
+            // Only if it really died of our SIGKILL: a process can exit
+            // on its own just before the kill reaches the group.
+            killed_by_runner: killed_by_runner[index] && exit == Exit::Signal(signal::SIGKILL),
+        });
     }
     unregister_group(started.pgid);
     report.wall = start.elapsed();
@@ -758,7 +881,7 @@ fn run_pipeline(pipeline: &Pipeline) -> Result<RunReport, RunError> {
         let stderr_path = pipeline.stderr.path().map(Path::to_path_buf);
         return Err(RunError::Failed(Box::new(Failure {
             program: process.program.clone(),
-            failure: describe_failure(process.exit, &process.usage),
+            failure: describe_failure(process),
             command: command_text,
             stderr_tail: stderr_path
                 .as_deref()
@@ -888,12 +1011,51 @@ mod tests {
     }
 
     #[test]
+    fn peak_is_the_process_own_not_the_parent_one() {
+        // in a process of its own: the 256 MB below would raise the bound of
+        // the other tests' commands
+        const CHILD: &str = "OPERA_MS_PEAK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runner::tests::peak_is_the_process_own_not_the_parent_one",
+                ])
+                .args(["--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // opera-ms (here the test process) much bigger than the commands
+        let mut big = vec![1u8; 256 << 20];
+        for i in (0..big.len()).step_by(4096) {
+            big[i] = 2;
+        }
+        std::hint::black_box(&mut big);
+        let mb = |r: &RunReport| r.peak_kb().map(|kb| kb / 1024);
+        // a small command: the parent's peak not reported as its own
+        let small = Pipeline::new(sh("sleep 0.2")).run().unwrap();
+        assert!(mb(&small).is_some_and(|m| m < 64), "{}", small.peak_text());
+        // a 50 MB string in the shell: read from /proc while it runs
+        let script = "x=$(head -c 50000000 /dev/zero | tr '\\0' a); sleep 0.3; echo ${#x}";
+        let fifty = Pipeline::new(sh(script)).run().unwrap();
+        assert!(
+            mb(&fifty).is_some_and(|m| (48..256).contains(&m)),
+            "{}",
+            fifty.peak_text()
+        );
+        std::hint::black_box(&big);
+    }
+
+    #[test]
     fn usage_is_measured() {
         let report = Pipeline::new(sh("i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done"))
             .run()
             .unwrap();
         assert!(report.cpu() > Duration::from_millis(50));
-        assert!(report.max_rss_kb() > 0);
+        assert!(report.peak_kb().is_some_and(|kb| kb > 0));
     }
 
     #[test]
