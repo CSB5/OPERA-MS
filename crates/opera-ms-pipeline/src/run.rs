@@ -1203,6 +1203,7 @@ impl Run {
                         scaffold_length_threshold: &r.opt.filled_scaff_length.to_string(),
                         racon_dir: &t.racon,
                         minimap2_dir: &t.minimap2,
+                        keep_intermediate: r.opt.keep_intermediate,
                     },
                 )
                 .context("Error in during gap_filling")?;

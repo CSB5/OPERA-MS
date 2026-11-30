@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 opera-ms-sys.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

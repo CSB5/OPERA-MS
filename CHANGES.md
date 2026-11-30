@@ -65,6 +65,13 @@
   set!`; racon 1.x exits with an error there, even with `-u`): the
   scaffold keeps its pre-consensus, as a scaffold without reads already
   did. Outputs are unchanged otherwise.
+- **Log:** the gap filling's minimap2 and racon commands (two per
+  scaffold, hundreds of thousands of lines in `opera-ms.log` on large
+  samples) are no longer all logged: the main log has the largest job,
+  a progress line every 10 % and a summary (scaffolds polished, kept
+  unpolished). With `--keep-intermediate`, every command goes to
+  `GAPFILLING/racon_jobs.log.gz`. A failed command is still reported in
+  full in the error.
 
 ## 2.0.0
 

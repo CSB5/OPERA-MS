@@ -7,7 +7,10 @@
 //!    `extract_read_sequence`).
 //! 2. minimap2 + racon polish each pre-consensus (`scaffold_racon`), in a
 //!    directory per scaffold that only exists while its job runs; a
-//!    scaffold without usable read overlaps keeps its pre-consensus.
+//!    scaffold without usable read overlaps keeps its pre-consensus. The
+//!    main log gets the largest job's commands, progress lines and a
+//!    summary (the others' commands: `racon_jobs.log.gz` with
+//!    `--keep-intermediate`).
 //! 3. Two tilings: the contigs are mapped on the consensus with minimap2 and
 //!    the contig sequences put back in place of the consensus (`remap`).
 //! 4. `scaffoldSeq.fasta.filled`: filled scaffolds, the others unchanged.
@@ -20,13 +23,15 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use opera_ms_core::bench::StepRecorder;
+use opera_ms_core::log::JobLog;
 use opera_ms_core::parallel::run_parallel;
 use opera_ms_core::runner::{Cmd, Output, Pipeline};
 
@@ -43,6 +48,9 @@ pub struct Args<'a> {
     pub scaffold_length_threshold: &'a str,
     pub racon_dir: &'a str,
     pub minimap2_dir: &'a str,
+    /// `--keep-intermediate`: the commands of the racon jobs in
+    /// `racon_jobs.log.gz` (otherwise only a summary in the main log).
+    pub keep_intermediate: bool,
 }
 
 fn read(path: &str) -> Result<String> {
@@ -1386,6 +1394,41 @@ fn space_warning(wd: &str, read_file: &str) -> Option<String> {
     })
 }
 
+/// Progress lines of the racon jobs in the main log, every 10%.
+struct Progress {
+    total: usize,
+    done: AtomicUsize,
+    start: Instant,
+}
+
+impl Progress {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            done: AtomicUsize::new(0),
+            start: Instant::now(),
+        }
+    }
+
+    fn done(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(percent) = progress_step(done, self.total) {
+            opera_ms_core::log::file_only(&format!(
+                " *** racon: {done}/{} scaffolds ({percent}%), {:.0} s",
+                self.total,
+                self.start.elapsed().as_secs_f64()
+            ));
+        }
+    }
+}
+
+/// The percentage to report when job `done` of `total` ends: when it
+/// reaches a new multiple of 10% (each reported once).
+fn progress_step(done: usize, total: usize) -> Option<usize> {
+    let tenth = |n: usize| n * 10 / total.max(1);
+    (done <= total && tenth(done) > tenth(done - 1)).then(|| tenth(done) * 10)
+}
+
 /// The racon jobs: the scaffolds by decreasing work (the size of
 /// their read pool), largest first, and each with
 /// ceil(work / (total work / threads)) threads, at most `nproc`: a scaffold
@@ -1407,9 +1450,21 @@ fn racon_plan(work: Vec<(String, u64)>, nproc: usize) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// How a racon job's commands are logged: `None` in the main log, or
+/// quiet with their own log if any (see `Pipeline::quiet`).
+type JobLogging = Option<Option<Arc<JobLog>>>;
+
+fn logged(pipeline: Pipeline, logging: &JobLogging) -> Pipeline {
+    match logging {
+        None => pipeline,
+        Some(job_log) => pipeline.quiet(job_log.clone()),
+    }
+}
+
 /// The racon job of a scaffold: its pre-consensus and read pool are put in
 /// `<wd>/<scaff>/` (`scaffold_racon`'s inputs), and the directory removed
-/// once `racon.fa` is read; it is left for inspection on errors.
+/// once `racon.fa` is read; it is left for inspection on errors. Also
+/// returns whether racon polished it (see `scaffold_racon`).
 #[allow(clippy::too_many_arguments)]
 fn racon_job(
     rec: &StepRecorder<'_>,
@@ -1419,7 +1474,8 @@ fn racon_job(
     pre: &PreConsensus,
     a: &Args<'_>,
     threads: usize,
-) -> Result<(String, String)> {
+    logging: &JobLogging,
+) -> Result<(String, String, bool)> {
     let dir = format!("{wd}/{scaff}");
     remove_if_exists(&dir)?;
     fs::create_dir_all(&dir).with_context(|| format!("cannot create {dir}"))?;
@@ -1428,10 +1484,10 @@ fn racon_job(
         fs::write(&path, record).with_context(|| format!("cannot write {path}"))?;
     }
     pools.write_pool(scaff, &format!("{dir}/{POOL}"))?;
-    scaffold_racon(rec, &dir, a.racon_dir, a.minimap2_dir, threads)?;
+    let polished = scaffold_racon(rec, &dir, a.racon_dir, a.minimap2_dir, threads, logging)?;
     let racon = read(&format!("{dir}/racon.fa"))?;
     remove_if_exists(&dir)?;
-    Ok((scaff.to_string(), racon))
+    Ok((scaff.to_string(), racon, polished))
 }
 
 /// racon 1.x's error (exit code 1) when no overlap is left once it has
@@ -1439,37 +1495,41 @@ fn racon_job(
 /// alignments whose query and target spans differ too much.
 const RACON_NO_OVERLAP: &str = "empty overlap set!";
 
-/// `racon.fa` of a scaffold: the pre-consensus as is without a read pool
-/// or a read overlap racon can use (what `-u` gives for a target without
-/// coverage, and what racon 0.x of OPERA-MS 0.9 output).
+/// `racon.fa` of a scaffold. False if it is the pre-consensus as is: no
+/// read pool, or no read overlap racon can use (what `-u` gives for a
+/// target without coverage, and what racon 0.x of OPERA-MS 0.9 output).
 fn scaffold_racon(
     rec: &StepRecorder<'_>,
     dir: &str,
     racon_dir: &str,
     minimap2_dir: &str,
     threads: usize,
-) -> Result<()> {
+    logging: &JobLogging,
+) -> Result<bool> {
     let threads = threads.max(1).to_string();
     let pre = format!("{dir}/pre_consensus.fa");
     let pool = format!("{dir}/{POOL}");
     let racon_fa = format!("{dir}/racon.fa");
-    let unpolished = || -> Result<()> {
+    let unpolished = || -> Result<bool> {
         fs::copy(&pre, &racon_fa).with_context(|| format!("cannot copy {pre}"))?;
-        Ok(())
+        Ok(false)
     };
     if !Path::new(&pool).exists() {
         return unpolished();
     }
     let paf = format!("{pre}.filtered.paf");
-    let report = Pipeline::new(
+    let minimap2 = Pipeline::new(
         Cmd::new(format!("{minimap2_dir}/minimap2"))
             .args(["--cs=short", "-w5", "-m0", "-t", &threads])
             .args([&pre, &pool]),
     )
     .stdout(Output::File(paf.clone().into()))
-    .stderr(Output::File(format!("{paf}.err").into()))
-    .run()
-    .with_context(|| format!("Error during minimap2. Please see {paf}.err for details"))?;
+    .stderr(Output::File(format!("{paf}.err").into()));
+    // the error carries the command and the end of its error output: a
+    // quiet command isn't in the main log
+    let report = logged(minimap2, logging)
+        .run()
+        .map_err(|e| anyhow::anyhow!("Error during minimap2: {e}"))?;
     rec.record(&report);
     if fs::metadata(&paf).is_ok_and(|m| m.len() == 0) {
         return unpolished();
@@ -1487,7 +1547,7 @@ fn scaffold_racon(
     let racon = Pipeline::new(Cmd::new(format!("{racon_dir}/racon")).args(args))
         .stdout(Output::File(raw.clone().into()))
         .stderr(Output::File(err.clone().into()));
-    let report = match racon.run() {
+    let report = match logged(racon, logging).run() {
         Ok(report) => report,
         Err(e) => {
             if let Some(report) = e.report() {
@@ -1497,8 +1557,7 @@ fn scaffold_racon(
                 remove_if_exists(&raw)?;
                 return unpolished();
             }
-            return Err(e)
-                .with_context(|| format!("Error during racon. Please see {err} for details"));
+            bail!("Error during racon: {e}");
         }
     };
     rec.record(&report);
@@ -1520,7 +1579,7 @@ fn scaffold_racon(
     if fs::metadata(&racon_fa).is_ok_and(|m| m.len() == 0) {
         return unpolished();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// One tiling: nucmer, PAF, contigs in the gaps, remap, rescue of the
@@ -1638,16 +1697,56 @@ fn gap_filling_steps(rec: &StepRecorder<'_>, a: &Args<'_>, log: &Mutex<String>) 
         .map(|n| (n.clone(), pools.pool_size(n)))
         .collect();
     let plan = racon_plan(work, a.nproc.max(1));
-    let racon: HashMap<String, String> = rec.substep("racon", |sub| {
-        let (pools, pre) = (&pools, &pre);
+    let job_log_path = format!("{wd}/racon_jobs.log.gz");
+    remove_if_exists(&job_log_path)?;
+    let job_log = if a.keep_intermediate {
+        Some(Arc::new(
+            JobLog::create(Path::new(&job_log_path))
+                .with_context(|| format!("cannot write {job_log_path}"))?,
+        ))
+    } else {
+        None
+    };
+    let progress = Progress::new(plan.len());
+    let results: Vec<(String, String, bool)> = rec.substep("racon", |sub| {
+        let (pools, pre, progress) = (&pools, &pre, &progress);
         let jobs: Vec<_> = plan
             .iter()
-            .map(|(name, threads)| move || racon_job(sub, wd, name, pools, pre, a, *threads))
+            .enumerate()
+            .map(|(i, (name, threads))| {
+                // the largest job in the main log, as an example of the
+                // commands; the others quiet
+                let logging: JobLogging = (i > 0).then(|| job_log.clone());
+                move || {
+                    let result = racon_job(sub, wd, name, pools, pre, a, *threads, &logging);
+                    progress.done();
+                    result
+                }
+            })
             .collect();
         run_parallel(jobs, a.nproc.max(1))
-            .map(|results| results.into_iter().collect())
             .map_err(|e| anyhow::anyhow!("Error during consensus sequence generation: {e}"))
     })?;
+    if let Some(job_log) = &job_log {
+        job_log
+            .finish()
+            .with_context(|| format!("cannot write {job_log_path}"))?;
+    }
+    let unpolished = results.iter().filter(|r| !r.2).count();
+    opera_ms_core::log::file_only(&format!(
+        " *** racon: {} scaffolds polished, {unpolished} kept unpolished (no read overlap), {:.0} s{}",
+        results.len() - unpolished,
+        start.elapsed().as_secs_f64(),
+        if job_log.is_some() {
+            format!("; commands in {job_log_path}")
+        } else {
+            String::new()
+        }
+    ));
+    let racon: HashMap<String, String> = results
+        .into_iter()
+        .map(|(name, text, _)| (name, text))
+        .collect();
     pools.remove()?;
     let tilling_dir = format!("{wd}/TILLING");
     fs::create_dir_all(&tilling_dir).with_context(|| format!("cannot create {tilling_dir}"))?;
@@ -1711,6 +1810,14 @@ fn gap_filling_steps(rec: &StepRecorder<'_>, a: &Args<'_>, log: &Mutex<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_every_tenth() {
+        let steps: Vec<_> = (1..=25).filter_map(|d| progress_step(d, 25)).collect();
+        assert_eq!(steps, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        let steps: Vec<_> = (1..=3).filter_map(|d| progress_step(d, 3)).collect();
+        assert_eq!(steps, [30, 60, 100]);
+    }
 
     #[test]
     fn substr_like_perl() {
@@ -1870,37 +1977,67 @@ mod tests {
         let dir = tmp.path().join("job");
         fs::create_dir_all(&tools).unwrap();
         let (tools_s, dir_s) = (tools.to_str().unwrap(), dir.to_str().unwrap());
+        let job_log_path = tmp.path().join("jobs.log.gz");
+        let sink = Arc::new(JobLog::create(&job_log_path).unwrap());
+        let job_log = Some(Some(Arc::clone(&sink)));
         let pre = ">opera_scaffold_1\nACGT\n";
-        // (PAF, racon's error, kept unpolished)
+        // (PAF, racon's error, polished or the error expected)
         let cases = [
-            ("", "", true),
+            ("", "", Ok(false)),
             (
                 "r\\t1\\n",
                 "[racon::Polisher::initialize] error: empty overlap set!",
-                true,
+                Ok(false),
             ),
             (
                 "r\\t1\\n",
                 "[racon::Polisher::initialize] error: other",
-                false,
+                Err("other"),
             ),
         ];
-        for (paf, racon_err, unpolished) in cases {
+        for (paf, racon_err, expected) in cases {
             remove_if_exists(dir_s).unwrap();
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("pre_consensus.fa"), pre).unwrap();
             fs::write(dir.join(POOL), "").unwrap();
             stub_tools(&tools, paf, racon_err);
-            let result: Result<()> =
-                bench.step("gap", |rec| scaffold_racon(rec, dir_s, tools_s, tools_s, 1));
-            if unpolished {
-                result.unwrap();
-                assert_eq!(fs::read_to_string(dir.join("racon.fa")).unwrap(), pre);
-            } else {
-                let e = format!("{:#}", result.unwrap_err());
-                assert!(e.starts_with("Error during racon."), "{e}");
-                assert!(e.contains("error: other"), "{e}");
+            let result: Result<bool> = bench.step("gap", |rec| {
+                scaffold_racon(rec, dir_s, tools_s, tools_s, 1, &job_log)
+            });
+            match expected {
+                Ok(polished) => {
+                    assert_eq!(result.unwrap(), polished, "{racon_err}");
+                    assert_eq!(fs::read_to_string(dir.join("racon.fa")).unwrap(), pre);
+                }
+                Err(text) => {
+                    let e = format!("{}", result.unwrap_err());
+                    assert!(
+                        e.starts_with("Error during racon: racon exited with code 1"),
+                        "{e}"
+                    );
+                    assert!(e.contains("command: ") && e.contains(text), "{e}");
+                }
             }
         }
+        sink.finish().unwrap();
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(&job_log_path).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        let started = |tool: &str| {
+            text.lines()
+                .filter(|l| l.contains(" | $ #") && l.contains(tool))
+                .count()
+        };
+        assert_eq!(
+            (started("/minimap2 "), started("/racon ")),
+            (3, 2),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches(" failed: racon exited with code 1").count(),
+            2,
+            "{text}"
+        );
     }
 }

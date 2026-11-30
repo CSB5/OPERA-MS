@@ -538,6 +538,7 @@ name = "opera-ms-core"
 version = "2.0.1-dev"
 dependencies = [
  "chrono",
+ "flate2",
  "opera-ms-sys",
  "tempfile",
  "thiserror",

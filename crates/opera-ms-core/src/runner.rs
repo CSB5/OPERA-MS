@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 use opera_ms_sys::process::{self as sys, Exit, Usage, signal};
 
+use crate::log::JobLog;
+
 /// Lines of a failed command's stderr quoted in the error message.
 const STDERR_TAIL_LINES: usize = 20;
 
@@ -212,6 +214,8 @@ pub struct Pipeline {
     stdout: Output,
     stderr: Output,
     timeout: Option<Duration>,
+    /// Not in the main log (see [`Pipeline::quiet`]).
+    quiet: Option<Option<Arc<JobLog>>>,
 }
 
 impl Pipeline {
@@ -223,7 +227,18 @@ impl Pipeline {
             stdout: Output::Null,
             stderr: Output::Null,
             timeout: None,
+            quiet: None,
         }
+    }
+
+    /// For a step's many small commands (one per scaffold...): the command
+    /// and how it ended go to `job_log` (if any) instead of the main log,
+    /// and the step logs a summary. A failure isn't logged either: the
+    /// caller reports it (the error carries the command and the end of its
+    /// error output) or recovers from it.
+    pub fn quiet(mut self, job_log: Option<Arc<JobLog>>) -> Self {
+        self.quiet = Some(job_log);
+        self
     }
 
     /// Adds a command reading the previous command's output (`| cmd`).
@@ -295,16 +310,21 @@ impl Pipeline {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let command = self.display();
         tracing::info!("running: {command}");
-        crate::log::file_only(&format!("$ #{id} {command}"));
+        let log = |text: &str| match &self.quiet {
+            None => crate::log::file_only(text),
+            Some(Some(job_log)) => job_log.line(text),
+            Some(None) => {}
+        };
+        log(&format!("$ #{id} {command}"));
         let result = run_pipeline(self);
         match &result {
-            Ok(report) => crate::log::file_only(&format!(
+            Ok(report) => log(&format!(
                 "  #{id} done: {:.1} s wall, {:.1} s CPU, {} MB peak",
                 report.wall.as_secs_f64(),
                 report.cpu().as_secs_f64(),
                 report.max_rss_kb() / 1024
             )),
-            Err(err) => crate::log::file_only(&format!("  #{id} failed: {err}")),
+            Err(err) => log(&format!("  #{id} failed: {err}")),
         }
         result
     }

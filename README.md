@@ -103,13 +103,15 @@ In the output directory:
   `opera_ms_clusters/all/`: one FASTA per cluster (`unclustered.fasta` for
   the contigs without a cluster). The clusters are conservative; contigs can
   be binned further with tools such as MetaBAT2;
-- `opera-ms.log`: every step and command; `benchmark.tsv`: time and memory
-  per step.
+- `opera-ms.log`: every step and command (for the gap filling's racon
+  jobs, one per scaffold: the largest job, progress lines and a summary);
+  `benchmark.tsv`: time and memory per step.
 - `intermediate_files/`: the files of each step. Some are removed once
   used; `--keep-intermediate` keeps them, for inspection: all the files of
   the strains' OPERA-LG runs (`strain_analysis/*/STRAIN_<n>/`, otherwise
-  only the scaffolds, contigs and logs) and the polishing alignments
-  (`polished_assembly/assembly.bam`).
+  only the scaffolds, contigs and logs), the polishing alignments
+  (`polished_assembly/assembly.bam`), and the commands of every racon job
+  (`opera_long_read/GAPFILLING/racon_jobs.log.gz`).
 
 ## Resources
 
