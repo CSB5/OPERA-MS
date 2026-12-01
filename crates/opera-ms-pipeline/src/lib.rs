@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bam_split;
 pub mod cluster_eval;
 pub mod cluster_filter;
 pub mod cluster_strain;

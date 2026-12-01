@@ -110,7 +110,8 @@ In the output directory:
   used; `--keep-intermediate` keeps them, for inspection: all the files of
   the strains' OPERA-LG runs (`strain_analysis/*/STRAIN_<n>/`, otherwise
   only the scaffolds, contigs and logs), the polishing alignments
-  (`polished_assembly/assembly.bam`), and the commands of every racon job
+  (`polished_assembly/assembly.bam`, and the per-group files of the variant
+  calling: `group_<n>.{fa,bam,bed,vcf}`), and the commands of every racon job
   (`opera_long_read/GAPFILLING/racon_jobs.log.gz`).
 
 ## Resources

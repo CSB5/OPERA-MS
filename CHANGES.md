@@ -72,6 +72,18 @@
   unpolished). With `--keep-intermediate`, every command goes to
   `GAPFILLING/racon_jobs.log.gz`. A failed command is still reported in
   full in the error.
+- **Memory:** the polishing (step 9) no longer runs out of memory on very
+  fragmented assemblies. Each freebayes job (one per thread) loaded the
+  header and indexes of the whole assembly before calling its own group
+  of contigs: 13.7 GB per job on a 10-million-contig assembly, over 600 GB
+  with 46 threads. Each job now gets its group's contigs and alignments
+  only (`group_<n>.fa`, `group_<n>.bam`, cut from `assembly.bam` in one
+  parallel pass). The assembly is no longer held in memory during the
+  polishing (tens of GB on large assemblies): only the contig names and
+  lengths are. Same polished contigs. In `polishing.vcf`, freebayes's QUAL
+  and `LEN` values can differ (they change with anything freebayes loads,
+  already with the number of threads before); the calls (positions,
+  alleles, read counts) are the same.
 - **Fix:** the peak memory of a command (`opera-ms.log`, and
   `peak_rss_single_mb` in `benchmark.tsv`) is its own. It was never below
   the peak of `opera-ms` itself so far (Linux passes a program's peak on

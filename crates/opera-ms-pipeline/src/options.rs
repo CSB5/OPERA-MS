@@ -55,7 +55,8 @@ pub struct Options {
     /// `--keep-intermediate`: keep the intermediate files otherwise removed
     /// once used: every file of the strains' OPERA-LG runs
     /// (`strain_analysis/*/STRAIN_<n>/`; otherwise only the scaffolds,
-    /// contigs and logs), the polishing alignments (`assembly.bam`) and
+    /// contigs and logs), the polishing alignments (`assembly.bam`, and
+    /// the per-group contigs, alignments, targets and variants) and
     /// the commands of every gap-filling racon job (`racon_jobs.log.gz`).
     pub keep_intermediate: bool,
     pub contig_len_thr: i64,
@@ -401,7 +402,7 @@ Optional arguments:
       --offline                    never download genomes: a genome missing from --genome-cache is skipped (or an error with --strict-genomes)
       --cluster-fasta              also write one FASTA file per cluster in opera_ms_clusters/all/ (default: only contig_info.txt, column CLUSTER)
       --keep-intermediate          keep intermediate files otherwise removed once used, for inspection: all OPERA-LG files of the strains
-                                   (strain_analysis/*/STRAIN_<n>/), the polishing alignments (polished_assembly/assembly.bam) and the commands
+                                   (strain_analysis/*/STRAIN_<n>/), the polishing alignments (polished_assembly/assembly.bam, group_<n>.*) and the commands
                                    of every gap-filling racon job (GAPFILLING/racon_jobs.log.gz); applies to the steps run with it
       --contig-file          STR   path to the contig file, if the short-reads have been assembled previously [default assembly using MEGAHIT]
       --num-processors       INT   number of processors to use (note that 2 is the minimum) [2]

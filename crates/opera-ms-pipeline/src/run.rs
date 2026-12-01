@@ -1353,7 +1353,7 @@ impl Run {
                 // POLCA's method, parallel; Polypolish first
                 // with --polisher polypolish-pypolca
                 let t = &r.tools;
-                let (fasta, summary) = crate::polishing::polish(
+                let summary = crate::polishing::polish(
                     rec,
                     &crate::polishing::Args {
                         dir: &dir,
@@ -1368,6 +1368,7 @@ impl Run {
                         polypolish_dir: &t.polypolish,
                         keep_intermediate: r.opt.keep_intermediate,
                     },
+                    &polished,
                 )
                 .context("Error in during polishing")?;
                 opera_ms_core::note!(
@@ -1376,7 +1377,7 @@ impl Run {
                     summary.variants,
                     summary.applied
                 );
-                write(&polished, &fasta)
+                Ok(())
             },
         )?;
         self.write_cluster_assembly(contig_info)
