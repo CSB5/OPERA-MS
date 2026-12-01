@@ -41,7 +41,7 @@ use opera_ms_core::bench::StepRecorder;
 use opera_ms_core::parallel::run_parallel;
 use opera_ms_core::runner::{Cmd, Output, Pipeline};
 
-use crate::coverage::BWA_BATCH_BASES;
+use crate::coverage::{BWA_BATCH_BASES, minibwa_index_args};
 
 /// The polishing method (`--polisher`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,8 @@ pub struct Args<'a> {
     /// `--polishing-memory`: the memory (GB) the freebayes jobs running at
     /// once may use (see `MemoryBudget`); `None`: one per thread.
     pub polishing_memory_gb: Option<f64>,
+    /// `--low-memory`: see `minibwa_index_args`.
+    pub low_memory: bool,
 }
 
 /// minibwa's index files of `asm` (`<asm>.l2b`, `<asm>.mbw`).
@@ -101,7 +103,12 @@ fn minibwa_index(rec: &StepRecorder<'_>, a: &Args<'_>, asm: &str, err: Output) -
     run(
         rec,
         Pipeline::new(
-            Cmd::new(format!("{}minibwa", a.minibwa_dir)).args(["index", "-t", &n, asm, asm]),
+            Cmd::new(format!("{}minibwa", a.minibwa_dir)).args(minibwa_index_args(
+                asm,
+                asm,
+                &n,
+                a.low_memory,
+            )),
         )
         .stdout(Output::Null)
         .stderr(err),

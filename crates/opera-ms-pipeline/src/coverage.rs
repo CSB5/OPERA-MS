@@ -28,6 +28,27 @@ const READ_SIZE_SAMPLE: usize = 1000;
 /// depend on the number of threads.
 pub const BWA_BATCH_BASES: &str = "200000000";
 
+/// The arguments of `minibwa index` for `fasta` (index files
+/// `<prefix>.l2b`, `<prefix>.mbw`). With `--low-memory`, `-l`: minibwa's
+/// low-memory construction, single-threaded: the same index files
+/// (byte-identical) with about 2.8 instead of 19 bytes per base, about 10
+/// times slower than the default with 16 threads (measured up to 2.2 Gb).
+pub fn minibwa_index_args(
+    fasta: &str,
+    prefix: &str,
+    threads: &str,
+    low_memory: bool,
+) -> Vec<String> {
+    let mut args = vec!["index".to_string()];
+    if low_memory {
+        args.push("-l".to_string());
+    } else {
+        args.extend(["-t".to_string(), threads.to_string()]);
+    }
+    args.extend([fasta.to_string(), prefix.to_string()]);
+    args
+}
+
 /// The settings of `cov_estimate.config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CovConfig {
@@ -271,6 +292,8 @@ pub struct Programs<'a> {
     /// `opera-ms __worker short_read_analysis` as a command.
     pub short_read_analysis: Cmd,
     pub recorder: &'a StepRecorder<'a>,
+    /// `--low-memory`: see [`minibwa_index_args`].
+    pub low_memory: bool,
 }
 
 fn log_and_run(rec: &StepRecorder<'_>, pipeline: Pipeline) -> Result<()> {
@@ -346,19 +369,18 @@ pub fn estimate(config_file: &str, cwd: &str, programs: Programs<'_>) -> Result<
     };
     let contig_name = c.contigs_file.rsplit('/').next().unwrap_or(&c.contigs_file);
     let index = format!("{folder}{contig_name}");
-    // minibwa: multithreaded index
+    // minibwa: multithreaded index (low-memory one with --low-memory)
     let mapper = in_dir(&c.tools_dir, "minibwa");
     let index_files = [format!("{index}.l2b"), format!("{index}.mbw")];
     if !Path::new(&index_files[0]).is_file() {
         log_and_run(
             programs.recorder,
-            Pipeline::new(Cmd::new(&mapper).args([
-                "index",
-                "-t",
-                &c.num_processor,
+            Pipeline::new(Cmd::new(&mapper).args(minibwa_index_args(
                 &c.contigs_file,
                 &index,
-            ]))
+                &c.num_processor,
+                programs.low_memory,
+            )))
             .stdout(Output::Append(preprocess_err.clone().into()))
             .stderr(Output::Append(preprocess_err.clone().into())),
         )
@@ -431,6 +453,18 @@ pub fn estimate(config_file: &str, cwd: &str, programs: Programs<'_>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minibwa_index_low_memory_is_single_threaded() {
+        assert_eq!(
+            minibwa_index_args("c.fa", "idx/c", "8", false),
+            ["index", "-t", "8", "c.fa", "idx/c"]
+        );
+        assert_eq!(
+            minibwa_index_args("c.fa", "idx/c", "8", true),
+            ["index", "-l", "c.fa", "idx/c"]
+        );
+    }
 
     const RUN: &str = "/data/ecoli_run";
 

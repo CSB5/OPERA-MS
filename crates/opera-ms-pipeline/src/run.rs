@@ -778,6 +778,7 @@ impl Run {
                     crate::coverage::Programs {
                         short_read_analysis: r.worker("short_read_analysis"),
                         recorder: rec,
+                        low_memory: r.opt.low_memory,
                     },
                 )
                 .context("Error in during coverage estimation (cov_estimate)")?;
@@ -1368,6 +1369,7 @@ impl Run {
                         polypolish_dir: &t.polypolish,
                         keep_intermediate: r.opt.keep_intermediate,
                         polishing_memory_gb: r.opt.polishing_memory_gb,
+                        low_memory: r.opt.low_memory,
                     },
                     &polished,
                 )

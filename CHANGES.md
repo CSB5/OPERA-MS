@@ -87,6 +87,12 @@
 - **Option:** `--polishing-memory GB` limits the memory of the polishing's
   freebayes jobs running at once: a job starts only while the largest
   jobs so far would still fit (default: no limit, one job per thread).
+- **Option:** `--low-memory` uses slower methods that need less memory,
+  with the same results. For now: the minibwa index (steps 3 and 9) is
+  built with minibwa's low-memory algorithm (`minibwa index -l`):
+  byte-identical index files with about 2.8 instead of 19 bytes per base
+  of assembly (a 13.5 Gb assembly: ~37 GB instead of 249 GB), but
+  single-threaded, about 10 times slower.
 - **Fix:** the peak memory of a command (`opera-ms.log`, and
   `peak_rss_single_mb` in `benchmark.tsv`) is its own. It was never below
   the peak of `opera-ms` itself so far (Linux passes a program's peak on

@@ -59,6 +59,9 @@ pub struct Options {
     /// the per-group contigs, alignments, targets and variants) and
     /// the commands of every gap-filling racon job (`racon_jobs.log.gz`).
     pub keep_intermediate: bool,
+    /// `--low-memory`: slower methods that use less memory, with the same
+    /// results; for now `minibwa index -l` (steps 3 and 9).
+    pub low_memory: bool,
     pub contig_len_thr: i64,
     pub contig_edge_len: i64,
     pub contig_window_len: i64,
@@ -99,6 +102,7 @@ impl Default for Options {
             no_polishing: false,
             cluster_fasta: false,
             keep_intermediate: false,
+            low_memory: false,
             contig_len_thr: 500,
             contig_edge_len: 80,
             contig_window_len: 340,
@@ -203,6 +207,8 @@ struct Cli {
     cluster_fasta: bool,
     #[arg(long = "keep-intermediate", action = ArgAction::SetTrue)]
     keep_intermediate: bool,
+    #[arg(long = "low-memory", action = ArgAction::SetTrue)]
+    low_memory: bool,
 
     #[arg(long = "single-genome", action = ArgAction::SetTrue, overrides_with = "no_single_genome")]
     single_genome: bool,
@@ -297,6 +303,7 @@ fn parse_options(args: &[OsString]) -> Result<Invocation, OptionsError> {
         offline: cli.offline,
         cluster_fasta: cli.cluster_fasta,
         keep_intermediate: cli.keep_intermediate,
+        low_memory: cli.low_memory,
         single_genome: negatable(
             cli.single_genome,
             cli.no_single_genome,
@@ -422,6 +429,9 @@ Optional arguments:
                                    of every gap-filling racon job (GAPFILLING/racon_jobs.log.gz); applies to the steps run with it
       --contig-file          STR   path to the contig file, if the short-reads have been assembled previously [default assembly using MEGAHIT]
       --num-processors       INT   number of processors to use (note that 2 is the minimum) [2]
+      --low-memory                 use slower methods that need less memory, same results; for now the minibwa index (steps 3 and 9)
+                                   is built single-threaded with about 7 times less memory (~2.8 instead of ~19 bytes per base),
+                                   about 10 times slower
       --version                    print the version
 
 "
@@ -544,6 +554,8 @@ mod tests {
         assert!(run(&["--cluster-fasta"]).cluster_fasta);
         assert!(!o.keep_intermediate);
         assert!(run(&["--keep-intermediate"]).keep_intermediate);
+        assert!(!o.low_memory);
+        assert!(run(&["--low-memory"]).low_memory);
     }
 
     #[test]
