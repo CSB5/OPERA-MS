@@ -84,6 +84,9 @@
   and `LEN` values can differ (they change with anything freebayes loads,
   already with the number of threads before); the calls (positions,
   alleles, read counts) are the same.
+- **Option:** `--polishing-memory GB` limits the memory of the polishing's
+  freebayes jobs running at once: a job starts only while the largest
+  jobs so far would still fit (default: no limit, one job per thread).
 - **Fix:** the peak memory of a command (`opera-ms.log`, and
   `peak_rss_single_mb` in `benchmark.tsv`) is its own. It was never below
   the peak of `opera-ms` itself so far (Linux passes a program's peak on

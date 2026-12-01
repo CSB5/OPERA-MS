@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write as _};
+use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use opera_ms_core::bench::StepRecorder;
@@ -85,6 +86,9 @@ pub struct Args<'a> {
     /// assembly they are on, and the per-group files (contigs, alignments,
     /// their indexes, targets and variants).
     pub keep_intermediate: bool,
+    /// `--polishing-memory`: the memory (GB) the freebayes jobs running at
+    /// once may use (see `MemoryBudget`); `None`: one per thread.
+    pub polishing_memory_gb: Option<f64>,
 }
 
 /// minibwa's index files of `asm` (`<asm>.l2b`, `<asm>.mbw`).
@@ -397,6 +401,76 @@ fn write_group_files(asm: &str, group_of: &[usize], files: &[GroupFiles]) -> Res
     Ok(())
 }
 
+/// `--polishing-memory`: the freebayes jobs start only while the memory
+/// they may use stays within the limit. A job is counted as the largest
+/// peak of the jobs ended so far plus 25 % (the whole limit before the
+/// first one ends: the largest group runs first, alone); a job always
+/// starts when none runs.
+struct MemoryBudget {
+    limit_kb: u64,
+    state: Mutex<BudgetState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    reserved_kb: u64,
+    running: usize,
+    largest_kb: u64,
+    /// The most jobs that ran at once (for the log).
+    most_running: usize,
+}
+
+/// A job's share of the budget, given back when dropped.
+struct Permit<'a> {
+    budget: &'a MemoryBudget,
+    reserved_kb: u64,
+    peak_kb: u64,
+}
+
+impl MemoryBudget {
+    fn new(limit_gb: f64) -> Self {
+        Self {
+            limit_kb: (limit_gb * 1024.0 * 1024.0) as u64,
+            state: Mutex::new(BudgetState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let need = if s.largest_kb > 0 {
+                s.largest_kb + s.largest_kb / 4
+            } else {
+                self.limit_kb
+            };
+            if s.running == 0 || s.reserved_kb + need <= self.limit_kb {
+                s.reserved_kb += need;
+                s.running += 1;
+                s.most_running = s.most_running.max(s.running);
+                return Permit {
+                    budget: self,
+                    reserved_kb: need,
+                    peak_kb: 0,
+                };
+            }
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut s = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved_kb -= self.reserved_kb;
+        s.running -= 1;
+        s.largest_kb = s.largest_kb.max(self.peak_kb);
+        drop(s);
+        self.budget.changed.notify_all();
+    }
+}
+
 /// POLCA's method on `input`, the polished contigs written to `out`.
 fn pypolca(rec: &StepRecorder<'_>, a: &Args<'_>, input: &str, out: &str) -> Result<Summary> {
     let d = a.dir;
@@ -494,6 +568,7 @@ fn pypolca(rec: &StepRecorder<'_>, a: &Args<'_>, input: &str, out: &str) -> Resu
         remove(&bam)?;
     }
 
+    let budget = a.polishing_memory_gb.map(MemoryBudget::new);
     let samtools = format!("{}samtools", a.samtools_dir);
     let freebayes = format!("{}freebayes", a.freebayes_dir);
     let mut jobs = Vec::new();
@@ -533,12 +608,18 @@ fn pypolca(rec: &StepRecorder<'_>, a: &Args<'_>, input: &str, out: &str) -> Resu
         ]))
         .stdout(Output::Null)
         .stderr(group_err);
+        let budget = budget.as_ref();
         let keep = a.keep_intermediate;
         jobs.push(move || -> Result<()> {
+            let mut permit = budget.map(MemoryBudget::acquire);
             for pipeline in [index_fasta, index_bam, call] {
                 let report = pipeline.run()?;
                 rec.record(&report);
+                if let (Some(permit), Some(kb)) = (permit.as_mut(), report.peak_kb()) {
+                    permit.peak_kb = permit.peak_kb.max(kb);
+                }
             }
+            drop(permit);
             if !keep {
                 for path in f.inputs() {
                     remove(&path)?;
@@ -549,6 +630,17 @@ fn pypolca(rec: &StepRecorder<'_>, a: &Args<'_>, input: &str, out: &str) -> Resu
     }
     run_parallel(jobs, a.nproc.max(1))
         .map_err(|e| anyhow::anyhow!("Error during freebayes: {e}"))?;
+    if let (Some(budget), Some(gb)) = (&budget, a.polishing_memory_gb) {
+        let s = budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        opera_ms_core::log::file_only(&format!(
+            " *** polishing: --polishing-memory {gb} GB: at most {} of {} freebayes jobs at \
+             once (largest job: {} MB)",
+            s.most_running,
+            a.nproc.max(1),
+            s.largest_kb / 1024
+        ));
+    }
+
     // the variant lines of every group, by contig (each contig is in one
     // group, its variants in position order)
     let mut variants: HashMap<String, Vec<String>> = HashMap::new();
@@ -732,5 +824,31 @@ mod tests {
         assert_eq!(read(&files[0].fasta), ">b\nTT\n");
         assert_eq!(read(&files[1].fasta), ">a\nACGT\n>c\nG\n");
         assert_eq!(read(&files[1].bed), "a\t0\t4\nc\t0\t1\n");
+    }
+
+    #[test]
+    fn memory_budget_waits_for_room() {
+        let budget = MemoryBudget::new(1.0); // 1048576 kB
+        // nothing known yet: the first job takes the whole budget
+        let mut first = budget.acquire();
+        assert_eq!(first.reserved_kb, 1 << 20);
+        first.peak_kb = 300_000;
+        drop(first);
+        // then 375,000 kB per job: two fit, not three
+        let a = budget.acquire();
+        let b = budget.acquire();
+        assert_eq!(a.reserved_kb + b.reserved_kb, 750_000);
+        let s = budget.state.lock().unwrap();
+        assert!(s.reserved_kb + 375_000 > budget.limit_kb);
+        drop(s);
+        // a third waits until one ends
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| budget.acquire().reserved_kb);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiter.is_finished());
+            drop(a);
+            assert_eq!(waiter.join().unwrap(), 375_000);
+        });
+        drop(b);
     }
 }

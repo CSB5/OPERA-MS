@@ -1367,6 +1367,7 @@ impl Run {
                         freebayes_dir: &t.freebayes,
                         polypolish_dir: &t.polypolish,
                         keep_intermediate: r.opt.keep_intermediate,
+                        polishing_memory_gb: r.opt.polishing_memory_gb,
                     },
                     &polished,
                 )

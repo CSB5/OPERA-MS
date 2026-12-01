@@ -73,6 +73,9 @@ pub struct Options {
     /// OPERA-LG timeout before falling back to OPERA-LG-fast;
     /// `None`: no timeout.
     pub opera_lg_timeout: Option<Duration>,
+    /// `--polishing-memory`: memory (GB) for the polishing's freebayes jobs
+    /// running at once; `None`: one job per thread.
+    pub polishing_memory_gb: Option<f64>,
 }
 
 impl Default for Options {
@@ -105,6 +108,7 @@ impl Default for Options {
             filled_scaff_length: 499,
             polisher: crate::polishing::Polisher::Pypolca,
             opera_lg_timeout: Some(Duration::from_secs(300)),
+            polishing_memory_gb: None,
         }
     }
 }
@@ -237,6 +241,8 @@ struct Cli {
     opera_lg_timeout: Option<String>,
     #[arg(long = "polisher")]
     polisher: Option<String>,
+    #[arg(long = "polishing-memory")]
+    polishing_memory: Option<f64>,
 
     #[arg(long = "help", action = ArgAction::SetTrue)]
     help: bool,
@@ -328,6 +334,14 @@ fn parse_options(args: &[OsString]) -> Result<Invocation, OptionsError> {
                 .map_err(|e| OptionsError::Invalid(format!("--opera-lg-timeout: {e}")))?,
             None => defaults.opera_lg_timeout,
         },
+        polishing_memory_gb: match cli.polishing_memory {
+            Some(gb) if !(gb > 0.0 && gb.is_finite()) => {
+                return Err(OptionsError::Invalid(format!(
+                    "--polishing-memory: {gb}: a size in GB above 0"
+                )));
+            }
+            gb => gb,
+        },
         ..defaults
     };
     let options = options.update();
@@ -387,6 +401,8 @@ Optional arguments:
       --no-gap-filling             disable gap-filling stage
       --no-polishing               disable assembly polishing
       --polisher             STR   short-read polishing: pypolca (POLCA's method) or polypolish-pypolca [pypolca]
+      --polishing-memory     NUM   memory (GB) for the polishing's variant calling (freebayes jobs running at once; fewer
+                                   jobs start while the largest ones so far wouldn't fit) [no limit: one job per thread]
       --kmer-size            INT   kmer value used to assemble contigs [60]
       --contig-len-thr       INT   contig length threshold for clustering; contigs smaller than the threshold will be filtered out [500]
       --contig-edge-len      INT   during contig coverage calculation, number of bases filtered out from each contig end, to avoid biases due to lower mapping efficiency [80]
@@ -577,5 +593,16 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         assert_eq!(run(&["--opera-lg-timeout", "0"]).opera_lg_timeout, None);
+    }
+
+    #[test]
+    fn polishing_memory() {
+        assert_eq!(run(&["--num-processors", "4"]).polishing_memory_gb, None);
+        assert_eq!(
+            run(&["--polishing-memory", "350"]).polishing_memory_gb,
+            Some(350.0)
+        );
+        assert!(parse_args(&args(&["--polishing-memory", "0"])).is_err());
+        assert!(parse_args(&args(&["--polishing-memory", "x"])).is_err());
     }
 }
